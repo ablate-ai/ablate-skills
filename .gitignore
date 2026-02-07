@@ -14,5 +14,12 @@ __pycache__/
 *.bin
 !skills/**/*.bin
 /.claude/
+# 本地模型文件
+*.gguf
+tokenizer.json
+
+# Cargo 本地配置
+.cargo/
+
 # macOS
 .DS_Store
