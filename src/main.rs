@@ -6,8 +6,14 @@
  *   cargo run --release -- search "什么是假突破" --top 5
  */
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::llama_backend::LlamaBackend;
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::sampling::LlamaSampler;
 use ndarray::{Array2, Axis};
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -15,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
 use std::fs;
+use std::io::Write as IoWrite;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::pin::pin;
 
 // ── 配置 ──
 
@@ -28,7 +37,7 @@ const CHUNK_OVERLAP: usize = 100;
 
 // ── 数据结构 ──
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Chunk {
     text: String,
     filename: String,
@@ -202,10 +211,10 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn search(query: &str, top_k: usize) -> Result<()> {
+/// 搜索并返回 top-k chunk 及相似度分数（纯数据，不打印）
+fn search_chunks(query: &str, top_k: usize) -> Result<Vec<(Chunk, f32)>> {
     let mut client = EmbeddingClient::new()?;
 
-    // 加载向量库
     let bin_path = format!("{}/vectors.bin", ASSETS_DIR);
     if !Path::new(&bin_path).exists() {
         return Err(anyhow!(
@@ -215,12 +224,8 @@ fn search(query: &str, top_k: usize) -> Result<()> {
     let data = fs::read(&bin_path)?;
     let chunks: Vec<Chunk> = bincode::deserialize(&data)?;
 
-    println!("查询: {}", query);
-    println!("向量库: {} 个 chunk\n", chunks.len());
-
     let q_vec = client.embed(query)?;
 
-    // 暴力搜索 top-k
     let mut scores: Vec<(usize, f32)> = chunks
         .iter()
         .enumerate()
@@ -228,13 +233,144 @@ fn search(query: &str, top_k: usize) -> Result<()> {
         .collect();
     scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
-    for (rank, &(idx, score)) in scores.iter().take(top_k).enumerate() {
-        let c = &chunks[idx];
-        let preview: String = c.text.chars().take(200).collect();
+    let results: Vec<(Chunk, f32)> = scores
+        .iter()
+        .take(top_k)
+        .map(|&(idx, score)| (chunks[idx].clone(), score))
+        .collect();
+
+    Ok(results)
+}
+
+fn search(query: &str, top_k: usize) -> Result<()> {
+    println!("查询: {}", query);
+    let results = search_chunks(query, top_k)?;
+    println!("向量库搜索完成\n");
+
+    for (rank, (chunk, score)) in results.iter().enumerate() {
+        let preview: String = chunk.text.chars().take(200).collect();
         println!("[{}] 相似度: {:.4}", rank + 1, score);
-        println!("    来源: {} (chunk {})", c.filename, c.chunk_index);
+        println!("    来源: {} (chunk {})", chunk.filename, chunk.chunk_index);
         println!("    内容: {}\n", preview);
     }
+
+    Ok(())
+}
+
+// ── Qwen LLM 推理（llama.cpp Metal 加速）──
+
+const GGUF_MODEL_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+);
+
+/// 构造 ChatML 格式的 RAG prompt
+fn build_rag_prompt(question: &str, chunks: &[(Chunk, f32)]) -> String {
+    let mut context = String::new();
+    for (i, (chunk, _score)) in chunks.iter().enumerate() {
+        context.push_str(&format!(
+            "【参考资料 {}】（来源: {}）\n{}\n\n",
+            i + 1, chunk.filename, chunk.text
+        ));
+    }
+
+    format!(
+        "<|im_start|>system\n\
+         你是价格行为学交易专家助手。根据以下参考资料回答用户问题。\n\
+         要求：\n\
+         - 只基于参考资料内容回答，不要编造\n\
+         - 用简洁清晰的中文回答\n\
+         - 如果参考资料不足以回答，请如实说明<|im_end|>\n\
+         <|im_start|>user\n\
+         {context}\
+         问题：{question}<|im_end|>\n\
+         <|im_start|>assistant\n"
+    )
+}
+
+/// ask 子命令：RAG 问答
+fn ask(question: &str, top_k: usize, max_tokens: usize, temperature: f32, top_p: f32) -> Result<()> {
+    // 1. 检索相关 chunk
+    println!("正在搜索相关内容...");
+    let results = search_chunks(question, top_k)?;
+    println!("找到 {} 个相关片段\n", results.len());
+
+    for (i, (chunk, score)) in results.iter().enumerate() {
+        let preview: String = chunk.text.chars().take(80).collect();
+        println!("  [{}] {:.4} | {} | {}...", i + 1, score, chunk.filename, preview);
+    }
+    println!();
+
+    // 2. 构造 prompt
+    let prompt = build_rag_prompt(question, &results);
+
+    // 3. 加载模型并生成回答
+    println!("正在加载模型 Qwen2.5-1.5B-Instruct (Q4_K_M + Metal)...");
+
+    let backend = LlamaBackend::init()?;
+
+    // Metal: 全部层 offload 到 GPU
+    let model_params = pin!(LlamaModelParams::default().with_n_gpu_layers(1000));
+
+    let model = LlamaModel::load_from_file(&backend, GGUF_MODEL_PATH, &model_params)
+        .with_context(|| "加载 GGUF 模型失败")?;
+
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(8192))
+        .with_n_batch(8192);
+
+    let mut ctx = model
+        .new_context(&backend, ctx_params)
+        .with_context(|| "创建推理上下文失败")?;
+
+    println!("模型加载完成\n--- 回答 ---\n");
+
+    // 4. Tokenize prompt
+    let tokens_list = model
+        .str_to_token(&prompt, AddBos::Always)
+        .with_context(|| "Tokenize 失败")?;
+
+    // 5. Prefill: 提交所有 prompt token
+    let mut batch = LlamaBatch::new(tokens_list.len().max(512), 1);
+    let last_index = (tokens_list.len() - 1) as i32;
+    for (i, token) in (0_i32..).zip(tokens_list.iter()) {
+        batch.add(*token, i, &[0], i == last_index)?;
+    }
+    ctx.decode(&mut batch).with_context(|| "Prefill decode 失败")?;
+
+    // 6. 自回归生成
+    let mut sampler = LlamaSampler::chain_simple([
+        LlamaSampler::temp(temperature),
+        LlamaSampler::top_p(top_p, 1),
+        LlamaSampler::penalties(64, 1.1, 0.0, 0.0),
+        LlamaSampler::dist(42),
+    ]);
+
+    let mut n_cur = batch.n_tokens();
+    let n_len = n_cur + max_tokens as i32;
+    let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut output = String::new();
+
+    while n_cur < n_len {
+        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        sampler.accept(token);
+
+        if model.is_eog_token(token) {
+            break;
+        }
+
+        let piece = model.token_to_piece(token, &mut decoder, true, None)?;
+        print!("{}", piece);
+        std::io::stdout().flush()?;
+        output.push_str(&piece);
+
+        batch.clear();
+        batch.add(token, n_cur, &[0], true)?;
+        ctx.decode(&mut batch).with_context(|| "Decode 失败")?;
+        n_cur += 1;
+    }
+
+    println!("\n\n--- 结束 ---");
 
     Ok(())
 }
@@ -261,6 +397,23 @@ enum Commands {
         #[arg(short = 't', long = "top", default_value = "3")]
         top: usize,
     },
+    /// RAG 问答：搜索相关内容后用本地 LLM 生成回答
+    Ask {
+        /// 问题
+        question: String,
+        /// 检索 chunk 数量
+        #[arg(short = 'k', long = "top-k", default_value = "5")]
+        top_k: usize,
+        /// 最大生成 token 数
+        #[arg(short = 'm', long = "max-tokens", default_value = "512")]
+        max_tokens: usize,
+        /// 采样温度
+        #[arg(long, default_value = "0.3")]
+        temperature: f32,
+        /// Top-p 采样
+        #[arg(long, default_value = "0.85")]
+        top_p: f32,
+    },
 }
 
 fn main() -> Result<()> {
@@ -274,6 +427,15 @@ fn main() -> Result<()> {
         }
         Commands::Search { query, top } => {
             search(&query, top)?;
+        }
+        Commands::Ask {
+            question,
+            top_k,
+            max_tokens,
+            temperature,
+            top_p,
+        } => {
+            ask(&question, top_k, max_tokens, temperature, top_p)?;
         }
     }
 
